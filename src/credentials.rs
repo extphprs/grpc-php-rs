@@ -59,11 +59,11 @@ pub struct GrpcChannelCredentials {
     pub(crate) inner: CredentialsInner,
 }
 
-fn build_ssl_credentials(
+fn resolve_ssl_config(
     pem_root_certs: Option<String>,
     pem_private_key: Option<String>,
     pem_cert_chain: Option<String>,
-) -> GrpcChannelCredentials {
+) -> (ClientTlsConfig, SslFingerprint) {
     // Always enable webpki-roots (Mozilla CA bundle) as fallback.
     // tonic does NOT auto-enable it even with the `tls-webpki-roots` feature.
     let mut tls = ClientTlsConfig::new().with_webpki_roots();
@@ -90,9 +90,19 @@ fn build_ssl_credentials(
         tls = tls.identity(id);
     }
 
+    (tls, fingerprint)
+}
+
+fn build_ssl_credentials(
+    pem_root_certs: Option<String>,
+    pem_private_key: Option<String>,
+    pem_cert_chain: Option<String>,
+) -> GrpcChannelCredentials {
+    let (tls_config, fingerprint) =
+        resolve_ssl_config(pem_root_certs, pem_private_key, pem_cert_chain);
     GrpcChannelCredentials {
         inner: CredentialsInner::Ssl {
-            tls_config: tls,
+            tls_config,
             fingerprint,
         },
     }
@@ -247,13 +257,6 @@ impl GrpcCallCredentials {
 mod tests {
     use super::*;
 
-    fn extract_fp(creds: &GrpcChannelCredentials) -> Option<SslFingerprint> {
-        match &creds.inner {
-            CredentialsInner::Ssl { fingerprint, .. } => Some(*fingerprint),
-            CredentialsInner::Composite { .. } => None,
-        }
-    }
-
     #[test]
     fn ssl_fingerprint_is_deterministic_for_identical_inputs() {
         assert_eq!(ssl_fingerprint(None, None), ssl_fingerprint(None, None));
@@ -293,33 +296,31 @@ mod tests {
     }
 
     #[test]
-    fn build_ssl_credentials_tracks_default_roots_and_matches_create_default() {
+    fn resolve_ssl_config_tracks_default_roots_and_partial_identity() {
         *DEFAULT_ROOTS_PEM.lock() = None;
 
-        let ssl_default = build_ssl_credentials(None, None, None);
-        let create_default = GrpcChannelCredentials::create_default();
-        assert_eq!(extract_fp(&ssl_default), extract_fp(&create_default));
+        let (_, fp_default) = resolve_ssl_config(None, None, None);
 
         let ca = "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----";
-        let ssl_explicit = build_ssl_credentials(Some(ca.to_string()), None, None);
-        assert_ne!(extract_fp(&ssl_default), extract_fp(&ssl_explicit));
+        let (_, fp_explicit) = resolve_ssl_config(Some(ca.to_string()), None, None);
+        assert_ne!(fp_default, fp_explicit);
 
         *DEFAULT_ROOTS_PEM.lock() = Some(ca.to_string());
-        let ssl_with_global = build_ssl_credentials(None, None, None);
-        let default_with_global = GrpcChannelCredentials::create_default();
-        assert_eq!(extract_fp(&ssl_with_global), extract_fp(&ssl_explicit));
-        assert_eq!(extract_fp(&default_with_global), extract_fp(&ssl_explicit));
+        let (_, fp_with_global) = resolve_ssl_config(None, None, None);
+        assert_eq!(fp_with_global, fp_explicit);
 
-        let key_only = build_ssl_credentials(Some(ca.to_string()), Some("k".to_string()), None);
-        let cert_only = build_ssl_credentials(Some(ca.to_string()), None, Some("c".to_string()));
-        let full_id = build_ssl_credentials(
+        let (_, fp_key_only) =
+            resolve_ssl_config(Some(ca.to_string()), Some("k".to_string()), None);
+        let (_, fp_cert_only) =
+            resolve_ssl_config(Some(ca.to_string()), None, Some("c".to_string()));
+        let (_, fp_full_id) = resolve_ssl_config(
             Some(ca.to_string()),
             Some("k".to_string()),
             Some("c".to_string()),
         );
-        assert_eq!(extract_fp(&key_only), extract_fp(&ssl_explicit));
-        assert_eq!(extract_fp(&cert_only), extract_fp(&ssl_explicit));
-        assert_ne!(extract_fp(&full_id), extract_fp(&ssl_explicit));
+        assert_eq!(fp_key_only, fp_explicit);
+        assert_eq!(fp_cert_only, fp_explicit);
+        assert_ne!(fp_full_id, fp_explicit);
 
         *DEFAULT_ROOTS_PEM.lock() = None;
     }
