@@ -685,6 +685,179 @@ ledger('deadline-millisecond-resolution', true, 'now=0 span1us=0 past=4', 'now=4
         $code(Grpc\Timeval::now()->subtract(new Grpc\Timeval(1_000_000))));
 });
 
+ledger('persistent-channel-ssl-shared', true, 'a=2 b=2', 'a=2 b=0', function () {
+    global $TLS_TARGET, $CA_PEM;
+    $nonce = uniqid('ssl-shared', true);
+    $a = new Grpc\Channel($TLS_TARGET, [
+        'credentials' => Grpc\ChannelCredentials::createSsl($CA_PEM),
+        'grpc.probe_nonce' => $nonce,
+    ]);
+    $b = new Grpc\Channel($TLS_TARGET, [
+        'credentials' => Grpc\ChannelCredentials::createSsl($CA_PEM),
+        'grpc.probe_nonce' => $nonce,
+    ]);
+    if ($b->getConnectivityState() !== 0) return 'not-idle-at-start';
+    $a->getConnectivityState(true);
+    usleep(400_000);
+    return sprintf('a=%d b=%d', $a->getConnectivityState(), $b->getConnectivityState());
+});
+
+ledger('persistent-channel-ssl-default-shared', true, 'a=2 b=2 c=2', 'a=2 b=0 c=0', function () {
+    global $TLS_TARGET, $CA_PEM;
+    $nonce = uniqid('ssl-default-shared', true);
+    Grpc\ChannelCredentials::setDefaultRootsPem($CA_PEM);
+    try {
+        $a = new Grpc\Channel($TLS_TARGET, [
+            'credentials' => Grpc\ChannelCredentials::createSsl(),
+            'grpc.probe_nonce' => $nonce,
+        ]);
+        $b = new Grpc\Channel($TLS_TARGET, [
+            'credentials' => Grpc\ChannelCredentials::createDefault(),
+            'grpc.probe_nonce' => $nonce,
+        ]);
+        $c = new Grpc\Channel($TLS_TARGET, [
+            'credentials' => Grpc\ChannelCredentials::createSsl($CA_PEM),
+            'grpc.probe_nonce' => $nonce,
+        ]);
+    } finally {
+        Grpc\ChannelCredentials::invalidateDefaultRootsPem();
+    }
+    if ($b->getConnectivityState() !== 0 || $c->getConnectivityState() !== 0) return 'not-idle-at-start';
+    $a->getConnectivityState(true);
+    usleep(400_000);
+    return sprintf('a=%d b=%d c=%d', $a->getConnectivityState(), $b->getConnectivityState(), $c->getConnectivityState());
+});
+
+ledger('persistent-channel-ssl-isolated', true, 'a=2 b=0 c=0 d=0 e=0 f=0 g=0', 'a=2 b=0 c=0 d=0 e=0 f=0 g=0', function () {
+    global $TLS_TARGET, $CA_PEM;
+    $nonce = uniqid('ssl-isolated', true);
+    $keyPem = (string)file_get_contents(__DIR__ . '/server/tls/server.key');
+    $certPem = (string)file_get_contents(__DIR__ . '/server/tls/server.crt');
+    Grpc\ChannelCredentials::invalidateDefaultRootsPem();
+    $a = new Grpc\Channel($TLS_TARGET, [
+        'credentials' => Grpc\ChannelCredentials::createSsl($CA_PEM),
+        'grpc.probe_nonce' => $nonce,
+    ]);
+    $b = new Grpc\Channel($TLS_TARGET, [
+        'credentials' => Grpc\ChannelCredentials::createSsl($CA_PEM . "\n"),
+        'grpc.probe_nonce' => $nonce,
+    ]);
+    $c = new Grpc\Channel($TLS_TARGET, [
+        'credentials' => Grpc\ChannelCredentials::createSsl(),
+        'grpc.probe_nonce' => $nonce,
+    ]);
+    $d = new Grpc\Channel($TLS_TARGET, [
+        'credentials' => Grpc\ChannelCredentials::createSsl($CA_PEM, $keyPem, $certPem),
+        'grpc.probe_nonce' => $nonce,
+    ]);
+    $e = new Grpc\Channel($TLS_TARGET, [
+        'credentials' => Grpc\ChannelCredentials::createInsecure(),
+        'grpc.probe_nonce' => $nonce,
+    ]);
+    $f = new Grpc\Channel($TLS_TARGET, [
+        'credentials' => Grpc\ChannelCredentials::createSsl($CA_PEM),
+        'grpc.probe_nonce' => $nonce,
+        'force_new' => true,
+    ]);
+    $cc = Grpc\CallCredentials::createFromPlugin(fn($u) => []);
+    $g = new Grpc\Channel($TLS_TARGET, [
+        'credentials' => Grpc\ChannelCredentials::createComposite(Grpc\ChannelCredentials::createSsl($CA_PEM), $cc),
+        'grpc.probe_nonce' => $nonce,
+    ]);
+    $a->getConnectivityState(true);
+    usleep(400_000);
+    return sprintf(
+        'a=%d b=%d c=%d d=%d e=%d f=%d g=%d',
+        $a->getConnectivityState(),
+        $b->getConnectivityState(),
+        $c->getConnectivityState(),
+        $d->getConnectivityState(),
+        $e->getConnectivityState(),
+        $f->getConnectivityState(),
+        $g->getConnectivityState(),
+    );
+});
+
+ledger('persistent-channel-default-roots-change-isolated', true, 'a=2 b=0', 'a=2 b=0', function () {
+    global $TLS_TARGET, $CA_PEM;
+    $nonce = uniqid('roots-change', true);
+    Grpc\ChannelCredentials::setDefaultRootsPem($CA_PEM);
+    $a = new Grpc\Channel($TLS_TARGET, [
+        'credentials' => Grpc\ChannelCredentials::createSsl(),
+        'grpc.probe_nonce' => $nonce,
+    ]);
+    Grpc\ChannelCredentials::invalidateDefaultRootsPem();
+    $b = new Grpc\Channel($TLS_TARGET, [
+        'credentials' => Grpc\ChannelCredentials::createSsl(),
+        'grpc.probe_nonce' => $nonce,
+    ]);
+    $a->getConnectivityState(true);
+    usleep(400_000);
+    return sprintf('a=%d b=%d', $a->getConnectivityState(), $b->getConnectivityState());
+});
+
+ledger('persistent-channel-args-canonical-key', true, 'a=2 b=2 c=0 d=0', 'a=2 b=0 c=0 d=0', function () {
+    global $TLS_TARGET, $CA_PEM;
+    $nonce = uniqid('args-key', true);
+    $a = new Grpc\Channel($TLS_TARGET, [
+        'credentials' => Grpc\ChannelCredentials::createSsl($CA_PEM),
+        'grpc.probe_nonce' => $nonce,
+        'grpc.k1' => 1,
+        'grpc.k2' => 'x',
+    ]);
+    $b = new Grpc\Channel($TLS_TARGET, [
+        'credentials' => Grpc\ChannelCredentials::createSsl($CA_PEM),
+        'grpc.k2' => 'x',
+        'grpc.k1' => 1,
+        'grpc.probe_nonce' => $nonce,
+    ]);
+    $c = new Grpc\Channel($TLS_TARGET, [
+        'credentials' => Grpc\ChannelCredentials::createSsl($CA_PEM),
+        'grpc.probe_nonce' => $nonce,
+        'grpc.k1' => '1',
+        'grpc.k2' => 'x',
+    ]);
+    $d = new Grpc\Channel($TLS_TARGET, [
+        'credentials' => Grpc\ChannelCredentials::createSsl($CA_PEM),
+        'grpc.probe_nonce' => $nonce,
+        'grpc.k1' => '1,grpc.k2=x',
+    ]);
+    $a->getConnectivityState(true);
+    usleep(400_000);
+    return sprintf(
+        'a=%d b=%d c=%d d=%d',
+        $a->getConnectivityState(),
+        $b->getConnectivityState(),
+        $c->getConnectivityState(),
+        $d->getConnectivityState(),
+    );
+});
+
+ledger('persistent-channel-args-no-collision', true, 'a=2 c=0 d=0', 'a=2 c=2 d=2', function () {
+    global $TARGET;
+    $nonce = uniqid('args-nocollide', true);
+    $a = new Grpc\Channel($TARGET, [
+        'credentials' => Grpc\ChannelCredentials::createInsecure(),
+        'grpc.probe_nonce' => $nonce,
+        'grpc.k1' => 1,
+        'grpc.k2' => 'x',
+    ]);
+    $c = new Grpc\Channel($TARGET, [
+        'credentials' => Grpc\ChannelCredentials::createInsecure(),
+        'grpc.probe_nonce' => $nonce,
+        'grpc.k1' => '1',
+        'grpc.k2' => 'x',
+    ]);
+    $d = new Grpc\Channel($TARGET, [
+        'credentials' => Grpc\ChannelCredentials::createInsecure(),
+        'grpc.probe_nonce' => $nonce,
+        'grpc.k1' => '1,grpc.k2=x',
+    ]);
+    $a->getConnectivityState(true);
+    usleep(400_000);
+    return sprintf('a=%d c=%d d=%d', $a->getConnectivityState(), $c->getConnectivityState(), $d->getConnectivityState());
+});
+
 // ═══════════════════════════════ Runner ════════════════════════════════════
 
 $pass = 0;

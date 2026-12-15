@@ -1,3 +1,5 @@
+mod h2_spy;
+
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 use tonic::{transport::Server, Request, Response, Status, Streaming};
@@ -73,9 +75,9 @@ impl TestService for TestServiceImpl {
                         .push(hex(v.as_encoded_bytes()));
                 }
                 KeyAndValueRef::Binary(k, v) => {
-                    let decoded = v.to_bytes().map_err(|e| {
-                        Status::internal(format!("bad binary metadata: {e}"))
-                    })?;
+                    let decoded = v
+                        .to_bytes()
+                        .map_err(|e| Status::internal(format!("bad binary metadata: {e}")))?;
                     by_key
                         .entry(k.as_str().to_string())
                         .or_default()
@@ -92,10 +94,7 @@ impl TestService for TestServiceImpl {
         Ok(Response::new(Payload { body: body.into() }))
     }
 
-    async fn large_response(
-        &self,
-        request: Request<Payload>,
-    ) -> Result<Response<Payload>, Status> {
+    async fn large_response(&self, request: Request<Payload>) -> Result<Response<Payload>, Status> {
         // Default 64KB; a body of "size:N" requests N bytes (receive-path
         // benchmarks need large server->client transfers).
         let size = std::str::from_utf8(&request.into_inner().body)
@@ -104,9 +103,7 @@ impl TestService for TestServiceImpl {
             .and_then(|n| n.parse::<usize>().ok())
             .unwrap_or(64 * 1024);
         let body = vec![0x42u8; size];
-        Ok(Response::new(Payload {
-            body: body.into(),
-        }))
+        Ok(Response::new(Payload { body: body.into() }))
     }
 
     async fn error_response(
@@ -154,7 +151,9 @@ impl TestService for TestServiceImpl {
 
             match repeat {
                 Some(n) => {
-                    let msg = Payload { body: b"x".to_vec() };
+                    let msg = Payload {
+                        body: b"x".to_vec(),
+                    };
                     for _ in 0..n {
                         if tx.send(Ok(msg.clone())).await.is_err() {
                             break;
@@ -240,7 +239,14 @@ fn inject_authority<B>(mut req: http::Request<B>) -> http::Request<B> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let plain_addr = "0.0.0.0:50051".parse()?;
     let tls_addr: std::net::SocketAddr = "0.0.0.0:50052".parse()?;
-    eprintln!("TestServer listening on {plain_addr} (plaintext) and {tls_addr} (TLS)");
+    let spy_normal_addr: std::net::SocketAddr = "0.0.0.0:50053".parse()?;
+    let spy_blackhole_addr: std::net::SocketAddr = "0.0.0.0:50054".parse()?;
+    let spy_control_addr: std::net::SocketAddr = "0.0.0.0:50055".parse()?;
+    let spy_upstream_addr: std::net::SocketAddr = "127.0.0.1:50051".parse()?;
+    eprintln!(
+        "TestServer listening on {plain_addr} (plaintext), {tls_addr} (TLS), \
+         {spy_normal_addr}/{spy_blackhole_addr} (h2 spy), {spy_control_addr} (control)"
+    );
 
     // Long-lived self-signed test PKI, baked in at compile time
     // (tests/server/tls/, CA at tests/server/tls/ca.crt for clients).
@@ -264,7 +270,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .add_service(TestServiceServer::new(TestServiceImpl::default()))
         .serve(plain_addr);
 
-    tokio::try_join!(plain_srv, tls_srv)?;
+    let spy_srv = async {
+        h2_spy::serve(
+            spy_normal_addr,
+            spy_blackhole_addr,
+            spy_control_addr,
+            spy_upstream_addr,
+        )
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
+    };
+
+    tokio::try_join!(
+        async {
+            plain_srv
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
+        },
+        async {
+            tls_srv
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })
+        },
+        spy_srv,
+    )?;
 
     Ok(())
 }

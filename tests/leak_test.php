@@ -55,10 +55,16 @@ $GLOBALS['rpc_ok'] = 0;
 $GLOBALS['rpc_bad'] = 0;
 
 function rss_kb(): int {
-    // Linux container: VmRSS from /proc; macOS local runs: ru_maxrss (bytes)
     $status = @file_get_contents('/proc/self/status');
     if ($status !== false && preg_match('/VmRSS:\s+(\d+) kB/', $status, $m)) {
         return (int)$m[1];
+    }
+    $pid = getmypid();
+    if ($pid !== false) {
+        $out = @shell_exec('ps -o rss= -p ' . $pid);
+        if (is_string($out) && ctype_digit(trim($out))) {
+            return (int)trim($out);
+        }
     }
     return intdiv(getrusage()['ru_maxrss'] ?? 0, 1024);
 }
@@ -329,6 +335,7 @@ $failed = report_samples("Mixed workload (4 RPC types)", $samples, 4000) || $fai
 
 // ── Test 10: Object lifecycle — no network (20K iters) ──
 echo "\n--- Test 10: Object lifecycle - no network (20000 iterations) ---\n";
+$rssBefore10 = rss_kb();
 $samples = [];
 for ($i = 0; $i < 20000; $i++) {
     $sslCreds = Grpc\ChannelCredentials::createSsl();
@@ -351,11 +358,100 @@ for ($i = 0; $i < 20000; $i++) {
 }
 gc_collect_cycles();
 $samples[] = memory_get_usage();
+$rssAfter10 = rss_kb();
 $failed = report_samples("Object lifecycle (no network)", $samples, 4000) || $failed;
+$failed = report_rss("Object lifecycle (no network)", $rssBefore10, $rssAfter10, 20000, 16384) || $failed;
+
+// ── Test 11: Persistent SSL channels with fresh createSsl() (Issue #27) ──
+echo "\n--- Test 11: Persistent SSL channels - fresh createSsl() per channel (3000 iterations) ---\n";
+for ($i = 0; $i < 200; $i++) {
+    $ch = new Grpc\Channel('firestore.googleapis.com:443', [
+        'credentials' => Grpc\ChannelCredentials::createSsl(),
+    ]);
+    $ch->close();
+    unset($ch);
+}
+gc_collect_cycles();
+$rssBefore = rss_kb();
+$samples = [memory_get_usage()];
+for ($i = 0; $i < 3000; $i++) {
+    $ch = new Grpc\Channel('firestore.googleapis.com:443', [
+        'credentials' => Grpc\ChannelCredentials::createSsl(),
+    ]);
+    $ch->close();
+    unset($ch);
+    if (($i + 1) % 1000 === 0) {
+        gc_collect_cycles();
+        $samples[] = memory_get_usage();
+    }
+}
+$rssAfter = rss_kb();
+$failed = report_samples("Persistent SSL (fresh createSsl)", $samples, 1000) || $failed;
+$failed = report_rss("Persistent SSL (fresh createSsl)", $rssBefore, $rssAfter, 3000, 4096) || $failed;
+
+// ── Test 12: Non-persisted SSL channels (force_new => true, no RPCs) ──
+echo "\n--- Test 12: Non-persisted SSL channels - force_new without RPCs (2000 iterations) ---\n";
+for ($i = 0; $i < 200; $i++) {
+    $ch = new Grpc\Channel('firestore.googleapis.com:443', [
+        'credentials' => Grpc\ChannelCredentials::createSsl(),
+        'force_new' => true,
+    ]);
+    $ch->close();
+    unset($ch);
+}
+gc_collect_cycles();
+$rssBefore = rss_kb();
+$samples = [memory_get_usage()];
+for ($i = 0; $i < 2000; $i++) {
+    $ch = new Grpc\Channel('firestore.googleapis.com:443', [
+        'credentials' => Grpc\ChannelCredentials::createSsl(),
+        'force_new' => true,
+    ]);
+    $ch->close();
+    unset($ch);
+    if (($i + 1) % 500 === 0) {
+        gc_collect_cycles();
+        $samples[] = memory_get_usage();
+    }
+}
+$rssAfter = rss_kb();
+$failed = report_samples("Non-persisted SSL (force_new, no RPCs)", $samples, 500) || $failed;
+$failed = report_rss("Non-persisted SSL (force_new, no RPCs)", $rssBefore, $rssAfter, 2000, 8192) || $failed;
+
+// ── Test 13: Non-persisted Composite channels without RPCs ──
+echo "\n--- Test 13: Non-persisted Composite channels without RPCs (2000 iterations) ---\n";
+for ($i = 0; $i < 200; $i++) {
+    $sslCreds = Grpc\ChannelCredentials::createSsl();
+    $callCreds = Grpc\CallCredentials::createFromPlugin(static fn ($url) => ['authorization' => ['Bearer tok']]);
+    $composite = Grpc\ChannelCredentials::createComposite($sslCreds, $callCreds);
+    $ch = new Grpc\Channel('firestore.googleapis.com:443', ['credentials' => $composite]);
+    $ch->close();
+    unset($ch, $composite, $callCreds, $sslCreds);
+}
+gc_collect_cycles();
+$rssBefore = rss_kb();
+$samples = [memory_get_usage()];
+for ($i = 0; $i < 2000; $i++) {
+    $sslCreds = Grpc\ChannelCredentials::createSsl();
+    $callCreds = Grpc\CallCredentials::createFromPlugin(static fn ($url) => ['authorization' => ['Bearer tok']]);
+    $composite = Grpc\ChannelCredentials::createComposite($sslCreds, $callCreds);
+    $ch = new Grpc\Channel('firestore.googleapis.com:443', ['credentials' => $composite]);
+    $ch->close();
+    unset($ch, $composite, $callCreds, $sslCreds);
+    if (($i + 1) % 500 === 0) {
+        gc_collect_cycles();
+        $samples[] = memory_get_usage();
+    }
+}
+$rssAfter = rss_kb();
+$failed = report_samples("Non-persisted Composite (no RPCs)", $samples, 500) || $failed;
+$failed = report_rss("Non-persisted Composite (no RPCs)", $rssBefore, $rssAfter, 2000, 8192) || $failed;
 
 // ── Summary ──
 $final = memory_get_usage();
-echo "\n=== Final memory: " . format_bytes($final) . " (delta from baseline: " . format_bytes($final - $baseline, true) . ") ===\n";
+$rssEnd = rss_kb();
+echo "\n=== Final PHP memory: " . format_bytes($final) . " (delta from baseline: " . format_bytes($final - $baseline, true) . ") ===\n";
+echo "=== Final RSS: {$rssEnd} KB (start: {$GLOBALS['rss_start']} KB, delta: " . ($rssEnd - $GLOBALS['rss_start']) . " KB) ===\n";
 
 if ($failed) {
     echo "\nWARNING: One or more tests showed memory growth > 8KB — investigate.\n";
@@ -381,6 +477,17 @@ function report_samples(string $name, array $samples, int $interval): bool {
         ? "PASS (no significant growth)"
         : "INVESTIGATE (grew " . format_bytes($growth, true) . ", ~" . round($perIter, 2) . " B/iter)";
     echo "  Result: $verdict\n";
+    return $investigate;
+}
+
+function report_rss(string $name, int $beforeKb, int $afterKb, int $iters, int $maxGrowthKb): bool {
+    $growthKb = $afterKb - $beforeKb;
+    $perIter = $iters > 0 ? ($growthKb * 1024) / $iters : 0;
+    $investigate = $growthKb > $maxGrowthKb;
+    $verdict = !$investigate
+        ? "PASS (RSS {$beforeKb} -> {$afterKb} KB, delta " . sprintf('%+d', $growthKb) . " KB)"
+        : "INVESTIGATE (RSS {$beforeKb} -> {$afterKb} KB, delta +{$growthKb} KB, ~" . round($perIter, 1) . " B/iter, max +{$maxGrowthKb} KB)";
+    echo "  RSS ($name): $verdict\n";
     return $investigate;
 }
 

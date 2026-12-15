@@ -8,9 +8,39 @@ use ext_php_rs::types::Zval;
 use parking_lot::Mutex;
 use tonic::transport::{Channel, Endpoint};
 
-use crate::credentials::{CredentialsInner, GrpcChannelCredentials};
+use crate::credentials::{CredentialsInner, GrpcChannelCredentials, SslFingerprint};
 use crate::error::GrpcError;
 use crate::timeval::GrpcTimeval;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CredsKey {
+    Insecure,
+    Ssl(SslFingerprint),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ArgValue {
+    Int(i64),
+    Str(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PersistKey {
+    target: String,
+    creds: CredsKey,
+    args: Vec<(String, ArgValue)>,
+}
+
+impl PersistKey {
+    fn new(target: String, creds: CredsKey, mut args: Vec<(String, ArgValue)>) -> Self {
+        args.sort();
+        Self {
+            target,
+            creds,
+            args,
+        }
+    }
+}
 
 /// Connectivity states (Grpc\CHANNEL_* constant values).
 const CHANNEL_IDLE: i64 = 0;
@@ -18,23 +48,54 @@ pub(crate) const CHANNEL_CONNECTING: i64 = 1;
 pub(crate) const CHANNEL_READY: i64 = 2;
 pub(crate) const CHANNEL_TRANSIENT_FAILURE: i64 = 3;
 
+/// Drops the tonic `Channel` and, for non-persisted channels, pumps the
+/// current-thread runtime so its background `Buffer` task exits.
+/// Persisted channels skip pumping: they drop during TLS teardown.
+struct ManagedChannel {
+    channel: Option<Channel>,
+    drain_on_drop: bool,
+}
+
+impl ManagedChannel {
+    fn new(channel: Channel, drain_on_drop: bool) -> Self {
+        Self {
+            channel: Some(channel),
+            drain_on_drop,
+        }
+    }
+
+    fn clone_inner(&self) -> Option<Channel> {
+        self.channel.clone()
+    }
+}
+
+impl Drop for ManagedChannel {
+    fn drop(&mut self) {
+        drop(self.channel.take());
+        if self.drain_on_drop {
+            crate::runtime::pump_if_current_thread_idle();
+        }
+    }
+}
+
 /// Transport + connectivity state shared by every Grpc\Channel object (and
 /// the calls created from them) that refers to the same underlying channel.
 /// Mirrors ext-grpc's persistent channel list: same (target, args, TLS) key
 /// reuses one connection, and it outlives Channel::close() on one wrapper.
 pub(crate) struct SharedChannel {
-    pub(crate) channel: Channel,
+    channel: ManagedChannel,
     pub(crate) state: Mutex<i64>,
 }
 
 thread_local! {
     /// Per-PHP-thread persistent channel registry, keyed by target + args +
-    /// credentials. Thread-local because a channel's connection task lives on
-    /// the runtime of the thread that created it (see runtime.rs) — and PHP
-    /// userland cannot hand objects to another thread anyway. Channels with
-    /// per-call credentials plugins are NOT persisted (matching ext-grpc, which
-    /// excludes call-creds composites).
-    static CHANNEL_REGISTRY: RefCell<HashMap<String, Arc<SharedChannel>>> = RefCell::new(HashMap::new());
+    /// credentials content. Thread-local because a channel's connection task
+    /// lives on the runtime of the thread that created it (see runtime.rs) —
+    /// and PHP userland cannot hand objects to another thread anyway. Channels
+    /// with per-call credentials plugins are NOT persisted (matching ext-grpc,
+    /// which excludes call-creds composites).
+    static CHANNEL_REGISTRY: RefCell<HashMap<PersistKey, Arc<SharedChannel>>> =
+        RefCell::new(HashMap::new());
 }
 
 struct ChannelInner {
@@ -62,7 +123,9 @@ const DEFAULT_PORT: &str = "443";
 fn name_syntax_authority(target: &str) -> Option<String> {
     if let Some(rest) = target.strip_prefix("dns:") {
         let host = match rest.strip_prefix("//") {
-            Some(after) => after.split_once('/').map_or(after, |(_dns_server, host)| host),
+            Some(after) => after
+                .split_once('/')
+                .map_or(after, |(_dns_server, host)| host),
             None => rest,
         };
         // A bracketed IPv6 literal ends with ']' when it carries no port.
@@ -114,13 +177,13 @@ impl GrpcChannel {
             .ok_or_else(|| crate::error::invalid_argument(msg))?;
         let mut tls_config = None;
         let mut call_plugin = None;
-        let mut creds_id: u64 = 0; // 0 = insecure
+        let mut creds_key = CredsKey::Insecure;
 
         // Validate channel args like ext-grpc: string keys, int/string values.
         // 'credentials' and 'force_new' are extracted before validation there.
-        // Also collect a canonical key=value list for the persistence key.
+        // Also collect canonical typed args for the persistence key.
         let mut force_new = false;
-        let mut persist_parts: Vec<String> = Vec::new();
+        let mut persist_args: Vec<(String, ArgValue)> = Vec::new();
         for (key, val) in args.iter() {
             let key_str = match &key {
                 ext_php_rs::types::ArrayKey::Long(_) => {
@@ -135,18 +198,17 @@ impl GrpcChannel {
                 force_new = val.bool().unwrap_or(false) || val.long().is_some_and(|l| l != 0);
                 continue;
             }
-            let val_str = if let Some(l) = val.long() {
-                l.to_string()
+            let arg_val = if let Some(l) = val.long() {
+                ArgValue::Int(l)
             } else if let Some(s) = val.string() {
-                s
+                ArgValue::Str(s)
             } else {
                 return Err(crate::error::invalid_argument(
                     "args values must be int or string",
                 ));
             };
-            persist_parts.push(format!("{key_str}={val_str}"));
+            persist_args.push((key_str, arg_val));
         }
-        persist_parts.sort();
 
         // Extract credentials from args first — we need to know if TLS is
         // required before building the URI.
@@ -155,17 +217,20 @@ impl GrpcChannel {
             // any other non-ChannelCredentials value is an error, never a
             // silent plaintext fallback.
             if !creds_zval.is_null() {
-                let creds = creds_zval.extract::<&GrpcChannelCredentials>().ok_or_else(|| {
-                    crate::error::invalid_argument(
-                        "credentials must be a ChannelCredentials object",
-                    )
-                })?;
-                creds_id = creds.id;
+                let creds = creds_zval
+                    .extract::<&GrpcChannelCredentials>()
+                    .ok_or_else(|| {
+                        crate::error::invalid_argument(
+                            "credentials must be a ChannelCredentials object",
+                        )
+                    })?;
                 match &creds.inner {
                     CredentialsInner::Ssl {
                         tls_config: tls_cfg,
+                        fingerprint,
                     } => {
                         tls_config = Some(tls_cfg.clone());
+                        creds_key = CredsKey::Ssl(*fingerprint);
                     }
                     CredentialsInner::Composite {
                         tls_config: tls_cfg,
@@ -183,22 +248,35 @@ impl GrpcChannel {
         let max_decoding_message_size = args
             .get("grpc.max_receive_message_length")
             .and_then(|v| v.long())
-            .and_then(|v| if v == -1 { Some(usize::MAX) } else if v > 0 { Some(v as usize) } else { None });
+            .and_then(|v| {
+                if v == -1 {
+                    Some(usize::MAX)
+                } else if v > 0 {
+                    Some(v as usize)
+                } else {
+                    None
+                }
+            });
 
         let max_encoding_message_size = args
             .get("grpc.max_send_message_length")
             .and_then(|v| v.long())
-            .and_then(|v| if v == -1 { Some(usize::MAX) } else if v > 0 { Some(v as usize) } else { None });
+            .and_then(|v| {
+                if v == -1 {
+                    Some(usize::MAX)
+                } else if v > 0 {
+                    Some(v as usize)
+                } else {
+                    None
+                }
+            });
 
         // Persistent channel reuse (ext-grpc semantics): the same target +
-        // args + TLS kind shares one underlying transport across Channel
+        // args + TLS material shares one underlying transport across Channel
         // objects and requests. Call-credential composites and force_new
         // channels are never shared.
         let persist_key = if call_plugin.is_none() && !force_new {
-            Some(format!(
-                "{target}|creds={creds_id}|{}",
-                persist_parts.join(",")
-            ))
+            Some(PersistKey::new(target.clone(), creds_key, persist_args))
         } else {
             None
         };
@@ -228,7 +306,11 @@ impl GrpcChannel {
         let uri_target = match &authority {
             None if target.contains("://") => target.clone(),
             _ => {
-                let scheme = if tls_config.is_some() { "https" } else { "http" };
+                let scheme = if tls_config.is_some() {
+                    "https"
+                } else {
+                    "http"
+                };
                 format!("{scheme}://{}", authority.as_deref().unwrap_or(&target))
             }
         };
@@ -250,6 +332,13 @@ impl GrpcChannel {
             && ms > 0
         {
             endpoint = endpoint.keep_alive_timeout(Duration::from_millis(ms as u64));
+        }
+
+        // Background idle pings require GRPC_PHP_RS_RUNTIME=multi-thread.
+        if let Some(val) = args.get("grpc.keepalive_permit_without_calls")
+            && let Some(enabled) = val.long()
+        {
+            endpoint = endpoint.keep_alive_while_idle(enabled != 0);
         }
 
         // Extract SSL target name override
@@ -321,7 +410,7 @@ impl GrpcChannel {
         let channel = endpoint.connect_lazy();
 
         let shared = Arc::new(SharedChannel {
-            channel,
+            channel: ManagedChannel::new(channel, persist_key.is_none()),
             state: Mutex::new(CHANNEL_IDLE),
         });
         if let Some(key) = persist_key {
@@ -363,9 +452,7 @@ impl GrpcChannel {
             })?,
         };
         let inner = self.inner.as_ref().ok_or_else(|| {
-            crate::error::runtime_exception(
-                "getConnectivityState error.Channel is already closed.",
-            )
+            crate::error::runtime_exception("getConnectivityState error.Channel is already closed.")
         })?;
         // Let in-flight background work (an earlier try_to_connect probe, a
         // reconnect) progress before reading the state — see runtime::pump.
@@ -380,10 +467,15 @@ impl GrpcChannel {
             let rt = crate::runtime::get_runtime().map_err(PhpException::from)?;
             *shared.state.lock() = CHANNEL_CONNECTING;
             rt.spawn(async move {
-                let mut grpc = tonic::client::Grpc::new(shared.channel.clone());
-                let next = match grpc.ready().await {
-                    Ok(()) => CHANNEL_READY,
-                    Err(_) => CHANNEL_TRANSIENT_FAILURE,
+                let next = match shared.channel.clone_inner() {
+                    Some(ch) => {
+                        let mut grpc = tonic::client::Grpc::new(ch);
+                        match grpc.ready().await {
+                            Ok(()) => CHANNEL_READY,
+                            Err(_) => CHANNEL_TRANSIENT_FAILURE,
+                        }
+                    }
+                    None => CHANNEL_TRANSIENT_FAILURE,
                 };
                 *shared.state.lock() = next;
             });
@@ -393,11 +485,7 @@ impl GrpcChannel {
     }
 
     #[php(name = "watchConnectivityState")]
-    pub fn watch_connectivity_state(
-        &self,
-        last_state: &Zval,
-        deadline: &Zval,
-    ) -> PhpResult<bool> {
+    pub fn watch_connectivity_state(&self, last_state: &Zval, deadline: &Zval) -> PhpResult<bool> {
         let msg = "watchConnectivityState expects 1 long 1 timeval";
         let last_state =
             crate::args::long(last_state).ok_or_else(|| crate::error::invalid_argument(msg))?;
@@ -405,7 +493,9 @@ impl GrpcChannel {
             .extract::<&GrpcTimeval>()
             .ok_or_else(|| crate::error::invalid_argument(msg))?;
         let inner = self.inner.as_ref().ok_or_else(|| {
-            crate::error::runtime_exception("watchConnectivityState errorChannel is already closed.")
+            crate::error::runtime_exception(
+                "watchConnectivityState errorChannel is already closed.",
+            )
         })?;
 
         let shared = Arc::clone(&inner.shared);
@@ -439,7 +529,9 @@ impl GrpcChannel {
 impl GrpcChannel {
     /// Returns the tonic channel (for internal use by Call).
     pub(crate) fn get_tonic_channel(&self) -> Option<Channel> {
-        self.inner.as_ref().map(|i| i.shared.channel.clone())
+        self.inner
+            .as_ref()
+            .and_then(|i| i.shared.channel.clone_inner())
     }
 
     /// Returns the shared transport/state handle (for state updates by calls).
@@ -466,46 +558,177 @@ impl GrpcChannel {
 
     /// Returns the configured max decoding (receive) message size, if any.
     pub(crate) fn get_max_decoding_message_size(&self) -> Option<usize> {
-        self.inner.as_ref().and_then(|i| i.max_decoding_message_size)
+        self.inner
+            .as_ref()
+            .and_then(|i| i.max_decoding_message_size)
     }
 
     /// Returns the configured max encoding (send) message size, if any.
     pub(crate) fn get_max_encoding_message_size(&self) -> Option<usize> {
-        self.inner.as_ref().and_then(|i| i.max_encoding_message_size)
+        self.inner
+            .as_ref()
+            .and_then(|i| i.max_encoding_message_size)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::name_syntax_authority;
+    use super::{ArgValue, CredsKey, PersistKey, name_syntax_authority};
+    use crate::credentials::ssl_fingerprint;
 
     #[test]
     fn dns_targets() {
-        for target in ["dns:///localhost:50051", "dns:localhost:50051", "dns://8.8.8.8/localhost:50051"] {
-            assert_eq!(name_syntax_authority(target).as_deref(), Some("localhost:50051"), "{target}");
+        for target in [
+            "dns:///localhost:50051",
+            "dns:localhost:50051",
+            "dns://8.8.8.8/localhost:50051",
+        ] {
+            assert_eq!(
+                name_syntax_authority(target).as_deref(),
+                Some("localhost:50051"),
+                "{target}"
+            );
         }
-        assert_eq!(name_syntax_authority("dns:///example.com").as_deref(), Some("example.com:443"));
-        assert_eq!(name_syntax_authority("dns:///[::1]:50051").as_deref(), Some("[::1]:50051"));
-        assert_eq!(name_syntax_authority("dns:///[::1]").as_deref(), Some("[::1]:443"));
+        assert_eq!(
+            name_syntax_authority("dns:///example.com").as_deref(),
+            Some("example.com:443")
+        );
+        assert_eq!(
+            name_syntax_authority("dns:///[::1]:50051").as_deref(),
+            Some("[::1]:50051")
+        );
+        assert_eq!(
+            name_syntax_authority("dns:///[::1]").as_deref(),
+            Some("[::1]:443")
+        );
     }
 
     #[test]
     fn ip_targets() {
-        assert_eq!(name_syntax_authority("ipv4:127.0.0.1:50051").as_deref(), Some("127.0.0.1:50051"));
-        assert_eq!(name_syntax_authority("ipv4:127.0.0.1").as_deref(), Some("127.0.0.1:443"));
+        assert_eq!(
+            name_syntax_authority("ipv4:127.0.0.1:50051").as_deref(),
+            Some("127.0.0.1:50051")
+        );
+        assert_eq!(
+            name_syntax_authority("ipv4:127.0.0.1").as_deref(),
+            Some("127.0.0.1:443")
+        );
         assert_eq!(
             name_syntax_authority("ipv4:10.0.0.1:1,10.0.0.2:2").as_deref(),
             Some("10.0.0.1:1")
         );
-        assert_eq!(name_syntax_authority("ipv6:[::1]:50051").as_deref(), Some("[::1]:50051"));
-        assert_eq!(name_syntax_authority("ipv6:[::1]").as_deref(), Some("[::1]:443"));
-        assert_eq!(name_syntax_authority("ipv6:::1").as_deref(), Some("[::1]:443"));
+        assert_eq!(
+            name_syntax_authority("ipv6:[::1]:50051").as_deref(),
+            Some("[::1]:50051")
+        );
+        assert_eq!(
+            name_syntax_authority("ipv6:[::1]").as_deref(),
+            Some("[::1]:443")
+        );
+        assert_eq!(
+            name_syntax_authority("ipv6:::1").as_deref(),
+            Some("[::1]:443")
+        );
     }
 
     #[test]
     fn other_targets_are_left_alone() {
-        for target in ["localhost:50051", "http://localhost:50051", "https://example.com", "unix:///tmp/sock"] {
+        for target in [
+            "localhost:50051",
+            "http://localhost:50051",
+            "https://example.com",
+            "unix:///tmp/sock",
+        ] {
             assert_eq!(name_syntax_authority(target), None, "{target}");
         }
+    }
+
+    #[test]
+    fn persist_key_is_arg_order_independent() {
+        let fp = ssl_fingerprint(Some("ca"), None);
+        let a = PersistKey::new(
+            "example.com:443".into(),
+            CredsKey::Ssl(fp),
+            vec![
+                ("grpc.a".into(), ArgValue::Int(1)),
+                ("grpc.b".into(), ArgValue::Str("x".into())),
+            ],
+        );
+        let b = PersistKey::new(
+            "example.com:443".into(),
+            CredsKey::Ssl(fp),
+            vec![
+                ("grpc.b".into(), ArgValue::Str("x".into())),
+                ("grpc.a".into(), ArgValue::Int(1)),
+            ],
+        );
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn persist_key_distinguishes_types_delimiters_creds_and_targets() {
+        let ssl_a = CredsKey::Ssl(ssl_fingerprint(Some("ca-a"), None));
+        let ssl_b = CredsKey::Ssl(ssl_fingerprint(Some("ca-b"), None));
+
+        let k_int = PersistKey::new(
+            "example.com:443".into(),
+            CredsKey::Insecure,
+            vec![
+                ("grpc.k1".into(), ArgValue::Int(1)),
+                ("grpc.k2".into(), ArgValue::Str("x".into())),
+            ],
+        );
+        let k_str = PersistKey::new(
+            "example.com:443".into(),
+            CredsKey::Insecure,
+            vec![
+                ("grpc.k1".into(), ArgValue::Str("1".into())),
+                ("grpc.k2".into(), ArgValue::Str("x".into())),
+            ],
+        );
+        let k_delim = PersistKey::new(
+            "example.com:443".into(),
+            CredsKey::Insecure,
+            vec![("grpc.k1".into(), ArgValue::Str("1,grpc.k2=x".into()))],
+        );
+        let k_ssl_a = PersistKey::new("example.com:443".into(), ssl_a.clone(), vec![]);
+        let k_ssl_b = PersistKey::new("example.com:443".into(), ssl_b, vec![]);
+        let k_insec = PersistKey::new("example.com:443".into(), CredsKey::Insecure, vec![]);
+        let k_other_target = PersistKey::new("other.com:443".into(), ssl_a, vec![]);
+
+        assert_ne!(k_int, k_str);
+        assert_ne!(k_int, k_delim);
+        assert_ne!(k_ssl_a, k_ssl_b);
+        assert_ne!(k_ssl_a, k_insec);
+        assert_ne!(k_ssl_a, k_other_target);
+    }
+
+    #[test]
+    fn persisted_channel_in_registry_exits_thread_without_tls_panic() {
+        let handle = std::thread::spawn(|| {
+            // Match __construct TLS init order: registry before runtime.
+            let key = PersistKey::new("127.0.0.1:50051".into(), CredsKey::Insecure, vec![]);
+            let hit = super::CHANNEL_REGISTRY.with(|r| r.borrow().contains_key(&key));
+            assert!(!hit);
+
+            let rt = crate::runtime::get_runtime();
+            assert!(rt.is_ok());
+            if let Ok(rt) = rt {
+                let _guard = rt.enter();
+                let ep = super::Endpoint::from_static("http://127.0.0.1:50051");
+                let ch = ep.connect_lazy();
+                let shared = super::Arc::new(super::SharedChannel {
+                    channel: super::ManagedChannel::new(ch, false),
+                    state: super::Mutex::new(super::CHANNEL_IDLE),
+                });
+                super::CHANNEL_REGISTRY.with(|r| {
+                    r.borrow_mut().insert(key, shared);
+                });
+            }
+        });
+        assert!(
+            handle.join().is_ok(),
+            "worker thread must exit cleanly without TLS drop panic"
+        );
     }
 }

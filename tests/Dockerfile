@@ -165,6 +165,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 python3
 CMD ["sh", "-c", "python3 tests/refusing_server.py & sleep 1 && php tests/test_refused_stream.php"]
 
 # ---------------------------------------------------------------------------
+# Stage 9bb3: HTTP/2 keepalive test (current-thread + multi-thread)
+FROM test-base AS test-keepalive
+
+COPY --from=test-server-builder /build/target/release/grpc-test-server /usr/local/bin/grpc-test-server
+COPY tests/test_keepalive.php /app/tests/test_keepalive.php
+
+CMD ["sh", "-c", "grpc-test-server 2>/dev/null & sleep 1 && php tests/test_keepalive.php && GRPC_PHP_RS_RUNTIME=multi-thread php tests/test_keepalive.php"]
+
+# ---------------------------------------------------------------------------
 # Stage 9bc: gax-style promise concurrency test (issue #18) — drives the real
 # grpc/grpc library + Guzzle promises, the layer google/shopping-merchant-products
 # and every google-cloud-php client use for async batches.

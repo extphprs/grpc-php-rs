@@ -41,12 +41,12 @@ thread_local! {
 }
 
 fn mode() -> Mode {
-    *MODE.get_or_init(|| {
-        match std::env::var("GRPC_PHP_RS_RUNTIME").ok().as_deref() {
+    *MODE.get_or_init(
+        || match std::env::var("GRPC_PHP_RS_RUNTIME").ok().as_deref() {
             Some("multi-thread") | Some("multi_thread") | Some("mt") => Mode::MultiThread,
             _ => Mode::CurrentThread,
-        }
-    })
+        },
+    )
 }
 
 /// Returns the runtime for the current PHP thread (or the shared multi-thread
@@ -95,6 +95,25 @@ pub fn pump() -> Result<(), GrpcError> {
     Ok(())
 }
 
+/// Briefly drive the current-thread runtime on channel drop so tonic's
+/// background `Buffer` task exits. Safe to call from `Drop`.
+pub fn pump_if_current_thread_idle() {
+    if mode() != Mode::CurrentThread {
+        return;
+    }
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return;
+    }
+    let rt = LOCAL.try_with(|cell| cell.get().copied()).ok().flatten();
+    if let Some(rt) = rt {
+        rt.block_on(async {
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,7 +126,10 @@ mod tests {
         assert!(rt2.is_ok(), "second get_runtime() should succeed");
         let ptr1 = rt1.ok().map(|r| r as *const Runtime);
         let ptr2 = rt2.ok().map(|r| r as *const Runtime);
-        assert_eq!(ptr1, ptr2, "should return the same runtime instance on one thread");
+        assert_eq!(
+            ptr1, ptr2,
+            "should return the same runtime instance on one thread"
+        );
     }
 
     #[test]
@@ -130,6 +152,41 @@ mod tests {
             let handle = rt.spawn(async { 7 });
             let v = rt.block_on(async { handle.await });
             assert!(matches!(v, Ok(7)));
+        }
+    }
+
+    #[test]
+    fn pump_if_current_thread_idle_drains_dropped_channel_task() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let rt = get_runtime();
+        assert!(rt.is_ok());
+        if let Ok(rt) = rt {
+            let exited = Arc::new(AtomicBool::new(false));
+            let exited_task = Arc::clone(&exited);
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+            rt.spawn(async move {
+                while rx.recv().await.is_some() {}
+                exited_task.store(true, Ordering::SeqCst);
+            });
+            drop(tx);
+            pump_if_current_thread_idle();
+            assert!(
+                exited.load(Ordering::SeqCst),
+                "background task should exit after pump_if_current_thread_idle()"
+            );
+        }
+    }
+
+    #[test]
+    fn pump_if_current_thread_idle_is_safe_inside_block_on() {
+        let rt = get_runtime();
+        assert!(rt.is_ok());
+        if let Ok(rt) = rt {
+            rt.block_on(async {
+                pump_if_current_thread_idle();
+            });
         }
     }
 }

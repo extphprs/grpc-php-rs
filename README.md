@@ -97,6 +97,16 @@ $channel = new \Grpc\Channel('localhost:50051', [
 
 All existing gRPC PHP code works unchanged — `Grpc\Channel`, `Grpc\ChannelCredentials`, `Grpc\CallCredentials`, `Grpc\Timeval`, and all call types (`UnaryCall`, `ServerStreamingCall`, `ClientStreamingCall`, `BidiStreamingCall`).
 
+### Runtime Mode & Idle Keepalive
+
+By default, each PHP thread owns a Tokio `current_thread` runtime driven only while inside a gRPC call (measured ~2× faster for unary RPCs than a shared thread pool). Because nothing drives the runtime between PHP calls in that mode, background HTTP/2 keepalive pings while a channel is idle (`grpc.keepalive_permit_without_calls => 1` with `grpc.keepalive_time_ms`) require opting into the shared multi-thread runtime:
+
+```sh
+GRPC_PHP_RS_RUNTIME=multi-thread
+```
+
+> **Note:** Unlike C-core (where `grpc.http2.max_pings_without_data` defaults to `2`), hyper's idle keepalive pings indefinitely while idle. Make sure your server's keepalive policy permits pings without active streams at the interval you configure, or it may close the connection with `ENHANCE_YOUR_CALM` (`too_many_pings`).
+
 ## Compatibility & Performance
 
 Compatibility with `ext-grpc` is tracked case by case in a machine-checked

@@ -33,6 +33,7 @@ Commands:
   trailer     Run binary trailing metadata test with local gRPC test server
   unary       Run split-batch unary test with local gRPC test server
   refused     Run refused-stream retry test (GOAWAY / REFUSED_STREAM server)
+  keepalive   Run HTTP/2 keepalive test (current-thread + multi-thread wire PINGs)
   deadline    Run deadline-covers-connect test (blackholed endpoint, ~30s)
   lifecycle   Run connection lifecycle test (idle, server restarts, outage)
   promises    Run gax-style promise concurrency test (grpc/grpc + guzzle)
@@ -132,6 +133,13 @@ cmd_refused() {
     info "Running refused-stream retry test"
     run_target test-refused
     ok "Refused-stream retry test passed"
+}
+
+cmd_keepalive() {
+    build_target test-keepalive
+    info "Running HTTP/2 keepalive test"
+    run_target test-keepalive
+    ok "Keepalive test passed"
 }
 
 cmd_deadline() {
@@ -393,6 +401,8 @@ cmd_all() {
     echo ""
     cmd_refused
     echo ""
+    cmd_keepalive
+    echo ""
     cmd_deadline
     echo ""
     cmd_lifecycle
@@ -421,6 +431,7 @@ case "$command" in
     trailer)     cmd_trailer ;;
     unary)       cmd_unary ;;
     refused)     cmd_refused ;;
+    keepalive)   cmd_keepalive ;;
     deadline)    cmd_deadline ;;
     lifecycle)   cmd_lifecycle ;;
     promises)    cmd_promises ;;
